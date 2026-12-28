@@ -1,0 +1,12 @@
+{
+  "name": "bigbob.fun-gallery-cloud-zoom",
+  "display_name": "Gallery: zoom on online photos (bigbob.fun)",
+  "description": "Online photos (OneDrive, Dropbox) in full screen: pinch and double tap to zoom, like local photos.",
+  "category": "other",
+  "author": "bigbob",
+  "version": "1.2.1",
+  "compatible": [
+    "5.2.0.22",
+    "5.2.0.23"
+  ]
+}

@@ -1,0 +1,74 @@
+From ee27e7f7c8a9f802cc302c294015960982e9123c Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20COLIN?= <bigbob.fun@gmail.com>
+Date: Thu, 5 Nov 2026 02:13:44 +0100
+Subject: [PATCH 4/7] onedrive: Name downloaded thumbnails after their actual
+ format
+
+Thumbnails of PNG images (e.g. screenshots) are returned as PNG, but were
+saved with a .jpg extension, which the gallery could not display. Use a
+.png extension for PNG data.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../onedrive-images/onedriveimagesyncadaptor.cpp   | 14 +++++++++-----
+ .../onedrive-images/onedriveimagesyncadaptor.h     |  2 +-
+ 2 files changed, 10 insertions(+), 6 deletions(-)
+
+diff --git a/src/onedrive/onedrive-images/onedriveimagesyncadaptor.cpp b/src/onedrive/onedrive-images/onedriveimagesyncadaptor.cpp
+index 703fb6f..19fc573 100644
+--- a/src/onedrive/onedrive-images/onedriveimagesyncadaptor.cpp
++++ b/src/onedrive/onedrive-images/onedriveimagesyncadaptor.cpp
+@@ -463,14 +463,17 @@ void OneDriveImageSyncAdaptor::checkRemovedImages(const QString &albumId)
+     m_removedImages.append(dbImageIds.toList());
+ }
+ 
+-QString OneDriveImageSyncAdaptor::thumbnailFilePath(const QString &photoId)
++QString OneDriveImageSyncAdaptor::thumbnailFilePath(const QString &photoId, const QString &mimeType)
+ {
+     // Same location and name as libsocialcache's OneDriveImageDownloader uses
+     // for thumbnails (identifier = image id + ImageType::ThumbnailImage).
+     const QString identifier = photoId + QLatin1Char('0');
+     const QByteArray hash = QCryptographicHash::hash(identifier.toUtf8(), QCryptographicHash::Md5).toHex();
+-    return QStringLiteral("%1/Images/OneDrive/%2/%3.jpg")
+-            .arg(PRIVILEGED_DATA_DIR).arg(QLatin1Char(hash.at(0))).arg(identifier);
++    // The gallery picks the image format from the file name: keep the extension
++    // in line with the content (e.g. thumbnails of PNG screenshots are PNG).
++    const QString suffix = mimeType == QLatin1String("image/png") ? QStringLiteral("png") : QStringLiteral("jpg");
++    return QStringLiteral("%1/Images/OneDrive/%2/%3.%4")
++            .arg(PRIVILEGED_DATA_DIR).arg(QLatin1Char(hash.at(0))).arg(identifier).arg(suffix);
+ }
+ 
+ void OneDriveImageSyncAdaptor::requestThumbnail(int accountId, const QString &photoId, const QString &thumbnailUrl)
+@@ -503,13 +506,14 @@ void OneDriveImageSyncAdaptor::thumbnailFinishedHandler()
+     removeReplyTimeout(accountId, reply);
+ 
+     static const QMimeDatabase mimeDatabase;
++    const QString mimeType = mimeDatabase.mimeTypeForData(data).name();
+     if (error != QNetworkReply::NoError || data.isEmpty()
+-            || !mimeDatabase.mimeTypeForData(data).name().startsWith(QStringLiteral("image/"))) {
++            || !mimeType.startsWith(QStringLiteral("image/"))) {
+         // not fatal: the gallery downloads it on demand from the stable url
+         qCWarning(lcSocialPlugin) << "unable to download thumbnail for OneDrive image" << photoId
+                                   << "error:" << error << "HTTP code:" << httpCode;
+     } else {
+-        const QString path = thumbnailFilePath(photoId);
++        const QString path = thumbnailFilePath(photoId, mimeType);
+         QDir().mkpath(QFileInfo(path).absolutePath());
+         QFile file(path);
+         if (file.open(QFile::WriteOnly) && file.write(data) == data.size()) {
+diff --git a/src/onedrive/onedrive-images/onedriveimagesyncadaptor.h b/src/onedrive/onedrive-images/onedriveimagesyncadaptor.h
+index f588df7..c7c25e3 100644
+--- a/src/onedrive/onedrive-images/onedriveimagesyncadaptor.h
++++ b/src/onedrive/onedrive-images/onedriveimagesyncadaptor.h
+@@ -57,7 +57,7 @@ private:
+     void requestResource(int accountId, const QString &accessToken, const QString &onedriveResource = QString());
+     void requestNextLink(int accountId, const QString &accessToken, const QString &nextLink, bool isDefaultResource);
+     void requestThumbnail(int accountId, const QString &photoId, const QString &thumbnailUrl);
+-    static QString thumbnailFilePath(const QString &photoId);
++    static QString thumbnailFilePath(const QString &photoId, const QString &mimeType);
+ 
+ private Q_SLOTS:
+     void resourceFinishedHandler();
+-- 
+2.50.1
+

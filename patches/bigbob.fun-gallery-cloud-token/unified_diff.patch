@@ -1,0 +1,70 @@
+--- a/usr/lib64/qt5/qml/com/jolla/gallery/extensions/AccessTokensProvider.qml
++++ b/usr/lib64/qt5/qml/com/jolla/gallery/extensions/AccessTokensProvider.qml
+@@ -18,18 +18,37 @@
+                 expiryTimer.start()
+             }
+ 
+-            _accounts[accountId] = accountComponent.createObject(root, {"identifier": accountId})
++            console.log("bigbob.fun: AccessTokensProvider token requested from account", accountId)
++            _accounts[accountId] = accountComponent.createObject(root, {"identifier": accountId,
++                                                                        "requestedAt": Date.now()})
+             return
+         }
+ 
+         if (_accounts[accountId].accessToken !== "") {
+             accessTokenRetrieved(accountId, _accounts[accountId].accessToken)
++        } else if (Date.now() - _accounts[accountId].requestedAt > 15000) {
++            // bigbob.fun: no answer from the account for 15 s: start again
++            console.log("bigbob.fun: AccessTokensProvider no answer from account", accountId,
++                        "for 15 s (status", _accounts[accountId].status, ", error",
++                        _accounts[accountId].error, "): new request")
++            _forget(accountId)
++            requestAccessToken(accountId)
++        }
++    }
++
++    // bigbob.fun: forgets an account (failure or no answer) so that the next request starts again
++    function _forget(accountId) {
++        var account = _accounts[accountId]
++        delete _accounts[accountId]
++        if (account) {
++            account.destroy()
+         }
+     }
+ 
+     property Component accountComponent: Component {
+         Account {
+             property string accessToken
++            property double requestedAt
+ 
+             onAccessTokenChanged: {
+                 root.accessTokenRetrieved(identifier, accessToken)
+@@ -49,8 +68,18 @@
+                 var accessTok = data["AccessToken"]
+                 if (accessTok != "") {
+                     accessToken = accessTok
++                } else {
++                    console.log("bigbob.fun: AccessTokensProvider answer without token from account", identifier)
++                    root._forget(identifier)
+                 }
+             }
++
++            // bigbob.fun: sign-in failure logged and forgotten (it was ignored: endless wait)
++            onSignInError: {
++                console.log("bigbob.fun: AccessTokensProvider sign-in failed for account", identifier,
++                            ":", message, "(type", errorType, ")")
++                root._forget(identifier)
++            }
+         }
+     }
+ 
+@@ -64,6 +93,9 @@
+             // FIXME: we shouldn't cache locally at all, it is possible that the
+             // access token in signond expires and while this timer is running
+             // and locally cached version will be invalid during that time
++            for (var id in root._accounts) {
++                root._accounts[id].destroy()
++            }
+             root._accounts = {}
+         }
+     }

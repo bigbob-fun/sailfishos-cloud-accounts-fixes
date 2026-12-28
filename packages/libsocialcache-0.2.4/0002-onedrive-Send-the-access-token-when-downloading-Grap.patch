@@ -1,0 +1,121 @@
+From 76858e8109d2713f73d24c9c82eb3ef187ad7927 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20COLIN?= <bigbob.fun@gmail.com>
+Date: Thu, 5 Nov 2026 01:48:04 +0100
+Subject: [PATCH 2/2] onedrive: Send the access token when downloading Graph
+ thumbnail urls
+
+Thumbnails were always downloaded without an access token, which only
+works with the pre-authenticated urls returned in item listings. Those
+expire after about an hour.
+
+When the thumbnail url points to graph.microsoft.com (stable
+/me/drive/items/<id>/thumbnails/... url), request the account's access
+token through the existing accessTokenRequested() signal, keep the image
+pending until accessTokenRetrieved() is called, and send the token with
+the request. The redirect to the pre-authenticated location is followed
+without the token.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/qml/onedrive/onedriveimagedownloader.cpp | 44 +++++++++++++++++---
+ src/qml/onedrive/onedriveimagedownloader_p.h |  1 +
+ 2 files changed, 40 insertions(+), 5 deletions(-)
+
+diff --git a/src/qml/onedrive/onedriveimagedownloader.cpp b/src/qml/onedrive/onedriveimagedownloader.cpp
+index 677fdbe..4e262d4 100644
+--- a/src/qml/onedrive/onedriveimagedownloader.cpp
++++ b/src/qml/onedrive/onedriveimagedownloader.cpp
+@@ -18,6 +18,9 @@
+  */
+ 
+ #include "onedriveimagedownloader.h"
++
++#include <QtCore/QUrl>
++#include <QtCore/QSet>
+ #include "onedriveimagedownloader_p.h"
+ #include "onedriveimagedownloaderconstants_p.h"
+ 
+@@ -179,27 +182,55 @@ void OneDriveImageDownloader::cacheImages(QList<OneDriveImageDownloader::Uncache
+ {
+     Q_D(OneDriveImageDownloader);
+ 
++    QSet<int> tokenRequests;
+     Q_FOREACH (const UncachedImage& image, images) {
+-        // no need for access token for thumbnail images, else
+-        // emit accessTokenRequested(accountId); would be needed.
++        // Pre-authenticated thumbnail urls need no access token. Graph urls
++        // (e.g. /me/drive/items/<id>/thumbnails/0/medium/content) do; they
++        // redirect to a pre-authenticated location, to which the token is
++        // not forwarded.
++        QString accessToken;
++        if (QUrl(image.thumbnailUrl).host() == QLatin1String("graph.microsoft.com")) {
++            QMutexLocker locker(&d->m_cacheMutex);
++            accessToken = d->m_accessTokens.value(image.accountId);
++            if (accessToken.isEmpty()) {
++                d->m_pendingImages[image.accountId].append(image);
++                tokenRequests.insert(image.accountId);
++                continue;
++            }
++        }
++
+         Q_FOREACH (QVariant modelPtr, image.connectedModels) {
+             QVariantMap metadata;
+             metadata.insert(QLatin1String(TYPE_KEY), (int)OneDriveImageDownloader::ThumbnailImage);
+             metadata.insert(QLatin1String(IDENTIFIER_KEY), image.imageId);
+             metadata.insert(QLatin1String(URL_KEY), image.thumbnailUrl);
+             metadata.insert(QLatin1String(MODEL_KEY), modelPtr);
++            if (!accessToken.isEmpty()) {
++                metadata.insert(QLatin1String("accessToken"), accessToken);
++            }
+             queue(image.thumbnailUrl, metadata);
+         }
+     }
++
++    Q_FOREACH (int accountId, tokenRequests) {
++        emit accessTokenRequested(accountId);
++    }
+ }
+ 
+ void OneDriveImageDownloader::accessTokenRetrieved(const QString &accessToken, int accountId)
+ {
+     Q_D(OneDriveImageDownloader);
+ 
+-    // currently unused, but if we want to support full-size images in future...
+-    QMutexLocker locker(&d->m_cacheMutex);
+-    d->m_accessTokens.insert(accountId, accessToken);
++    QList<UncachedImage> pending;
++    {
++        QMutexLocker locker(&d->m_cacheMutex);
++        d->m_accessTokens.insert(accountId, accessToken);
++        pending = d->m_pendingImages.take(accountId);
++    }
++
++    if (!pending.isEmpty()) {
++        cacheImages(pending);
++    }
+ }
+ 
+ void OneDriveImageDownloader::accessTokenFailed(int accountId)
+@@ -207,4 +238,7 @@ void OneDriveImageDownloader::accessTokenFailed(int accountId)
+     Q_D(OneDriveImageDownloader);
+ 
+     qWarning() << "Failed to retrieve access token for account:" << accountId;
++
++    QMutexLocker locker(&d->m_cacheMutex);
++    d->m_pendingImages.remove(accountId);
+ }
+diff --git a/src/qml/onedrive/onedriveimagedownloader_p.h b/src/qml/onedrive/onedriveimagedownloader_p.h
+index 7c29b66..e5595f2 100644
+--- a/src/qml/onedrive/onedriveimagedownloader_p.h
++++ b/src/qml/onedrive/onedriveimagedownloader_p.h
+@@ -42,6 +42,7 @@ public:
+     QSet<OneDriveImageCacheModel*> m_connectedModels;
+     QMutex m_cacheMutex;
+     QMap<int, QString> m_accessTokens;
++    QMap<int, QList<OneDriveImageDownloader::UncachedImage> > m_pendingImages; // waiting for an access token
+     int m_optimalThumbnailSize;
+     QMap<QString, QMap<QNetworkReply*, QTimer *> > m_networkReplyTimeouts;
+ 
+-- 
+2.50.1
+

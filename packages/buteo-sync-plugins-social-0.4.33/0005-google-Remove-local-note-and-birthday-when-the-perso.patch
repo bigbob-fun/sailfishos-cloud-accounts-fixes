@@ -1,0 +1,44 @@
+From cb3e94df643a5f1c3233da90cebc170e8f463f64 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20COLIN?= <bigbob.fun@gmail.com>
+Date: Sun, 6 Dec 2026 22:07:00 +0100
+Subject: [PATCH 5/7] google: Remove local note and birthday when the person
+ has none
+
+Biography and Birthday saveContactDetails() returned early when Google sent
+no value, so a note or birthday deleted on the device was written back to
+the local database from the in-memory contact when the upsync response was
+stored, and reappeared right after editing. Other detail types already
+clear their details first.
+---
+ src/google/google-contacts/googlepeoplejson.cpp | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/google/google-contacts/googlepeoplejson.cpp b/src/google/google-contacts/googlepeoplejson.cpp
+index c79fc44..a479077 100644
+--- a/src/google/google-contacts/googlepeoplejson.cpp
++++ b/src/google/google-contacts/googlepeoplejson.cpp
+@@ -295,7 +295,9 @@ bool GooglePeople::Biography::saveContactDetails(QContact *contact, const QList<
+ {
+     // Only one biography allowed in a Google contact.
+     if (values.isEmpty()) {
+-        return true;
++        // The remote person has no value: drop any local one, otherwise a value
++        // deleted locally is saved back when the upsync response is stored.
++        return removeDetails<QContactNote>(contact);
+     }
+ 
+     QContactNote detail = contact->detail<QContactNote>();
+@@ -331,7 +333,9 @@ bool GooglePeople::Birthday::saveContactDetails(QContact *contact, const QList<B
+ {
+     // Only one birthday allowed in a Google contact.
+     if (values.isEmpty()) {
+-        return true;
++        // The remote person has no value: drop any local one, otherwise a value
++        // deleted locally is saved back when the upsync response is stored.
++        return removeDetails<QContactBirthday>(contact);
+     }
+ 
+     QContactBirthday detail = contact->detail<QContactBirthday>();
+-- 
+2.50.1
+

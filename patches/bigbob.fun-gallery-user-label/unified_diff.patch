@@ -1,0 +1,91 @@
+--- a/usr/lib64/qt5/qml/com/jolla/gallery/extensions/UserDelegate.qml
++++ b/usr/lib64/qt5/qml/com/jolla/gallery/extensions/UserDelegate.qml
+@@ -1,9 +1,11 @@
+-import QtQuick 2.0
++import QtQuick 2.6
+ import Sailfish.Silica 1.0
+ import com.jolla.gallery 1.0
+ import org.nemomobile.socialcache 1.0
+ import com.jolla.gallery.extensions 1.0
+ 
++// bigbob.fun: layout of the rows of the accounts page ("All" included):
++//   count | image | label (shrunk to fit)
+ BackgroundItem {
+     id: delegateItem
+ 
+@@ -12,35 +14,47 @@
+     property alias serviceIcon: thumbnail.serviceIcon
+     property alias title: titleLabel.text
+ 
+-    height: thumbnail.height
++    readonly property real _countWidth: countMetrics.advanceWidth
++
++    // thumbnail at the size of the icons in Settings > Accounts
++    height: thumbnail.height + 2 * Theme.paddingMedium
++
++    TextMetrics {
++        id: countMetrics
++        font.pixelSize: Theme.fontSizeLarge
++        text: "0000"
++    }
+ 
+     Label {
+         id: titleLabel
+ 
++        x: thumbnail.x + thumbnail.width + Theme.paddingLarge
++        width: delegateItem.width - x - Theme.horizontalPageMargin
++        anchors.verticalCenter: parent.verticalCenter
++        horizontalAlignment: Text.AlignLeft
++        fontSizeMode: Text.HorizontalFit
++        minimumPixelSize: Theme.fontSizeExtraSmall
+         elide: Text.ElideRight
+         font.pixelSize: Theme.fontSizeLarge
+         color: delegateItem.down ? Theme.highlightColor : Theme.primaryColor
+-        anchors {
+-            right: thumbnail.left
+-            rightMargin: Theme.paddingLarge
+-            verticalCenter: parent.verticalCenter
+-        }
+-    }
+-
+-    SlideshowIcon {
+-        id: thumbnail
+-        anchors.left: parent.horizontalCenter
+     }
+ 
+     Label {
+-        anchors {
+-            right: parent.right
+-            leftMargin: Theme.horizontalPageMargin
+-            left: thumbnail.right
+-            verticalCenter: parent.verticalCenter
+-        }
++        id: countLabel
++
++        x: Theme.horizontalPageMargin
++        width: delegateItem._countWidth
++        anchors.verticalCenter: parent.verticalCenter
++        horizontalAlignment: Text.AlignRight
+         text: model.dataCount
+         color: Theme.highlightColor
+         font.pixelSize: Theme.fontSizeLarge
+     }
++
++    SlideshowIcon {
++        id: thumbnail
++        x: countLabel.x + countLabel.width + Theme.paddingLarge
++        anchors.verticalCenter: parent.verticalCenter
++        width: Theme.iconSizeMedium
++    }
+ }
+--- a/usr/lib64/qt5/qml/com/jolla/gallery/extensions/UsersPage.qml
++++ b/usr/lib64/qt5/qml/com/jolla/gallery/extensions/UsersPage.qml
+@@ -29,6 +29,8 @@
+             id: pageHeader
+ 
+             title: root.title
++            // bigbob.fun: centred title (instead of right aligned)
++            rightMargin: Math.max(Theme.horizontalPageMargin, (width - _titleItem.implicitWidth) / 2)
+ 
+             BusyIndicator {
+                 id: busyIndicator

@@ -1,0 +1,12 @@
+{
+  "name": "bigbob.fun-onedrive-share-folder",
+  "display_name": "OneDrive and Dropbox sharing: choose the folder (bigbob.fun)",
+  "description": "Share pages of OneDrive and Dropbox: browse the folders, create one, 'Share here' button, last folder remembered for each account.",
+  "category": "other",
+  "author": "bigbob",
+  "version": "1.2.0",
+  "compatible": [
+    "5.2.0.22",
+    "5.2.0.23"
+  ]
+}

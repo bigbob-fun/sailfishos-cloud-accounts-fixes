@@ -1,0 +1,12 @@
+{
+  "name": "bigbob.fun-gallery-cloud-token",
+  "display_name": "Gallery: online photos no longer wait forever (bigbob.fun)",
+  "description": "Online photos (OneDrive, Dropbox): a failed or unanswered sign-in is retried instead of an endless spinner.",
+  "category": "other",
+  "author": "bigbob",
+  "version": "1.0.1",
+  "compatible": [
+    "5.2.0.22",
+    "5.2.0.23"
+  ]
+}

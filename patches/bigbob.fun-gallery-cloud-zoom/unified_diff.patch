@@ -1,0 +1,126 @@
+--- a/usr/lib64/qt5/qml/com/jolla/gallery/extensions/CloudImage.qml
++++ b/usr/lib64/qt5/qml/com/jolla/gallery/extensions/CloudImage.qml
+@@ -55,6 +55,8 @@
+     Connections {
+         target: container.accessTokensProvider
+         onAccessTokenRetrieved: {
++            console.log("bigbob.fun: CloudImage token received, account", accountId, "for", container.imageId,
++                        "(image account", container.accountId, ", waiting", _waitingForDownloadUrl, ")")
+             if (container.accountId == accountId && _waitingForDownloadUrl) {
+                 _waitingForDownloadUrl = false
+                 _downloadUrlRequested = true
+@@ -83,14 +85,32 @@
+                                 qsTrId("jolla_gallery_extensions-la-failed_to_download")
+     }
+ 
+-    Image {
+-        id: image
++    // bigbob.fun: ImageViewer (like the Nextcloud full-screen page) instead of a plain Image,
++    // to zoom with a pinch or a double tap; the rotation follows the EXIF data (ImageViewer).
++    ImageViewer {
++        id: viewer
++
++        anchors.fill: parent
++        active: container.isCurrentItem
++        viewMoving: fullscreenPage.slideshowView ? fullscreenPage.slideshowView.moving : false
++
++        onZoomedChanged: fullscreenPage.overlay.active = !zoomed
++        onClicked: {
++            if (zoomed) {
++                zoomOut()
++            } else {
++                fullscreenPage.overlay.active = !fullscreenPage.overlay.active
++            }
++        }
++    }
+ 
+-        asynchronous: true
+-        anchors.centerIn: parent
+-        rotation: -container.orientation
++    // bigbob.fun: "image" is the photo shown by ImageViewer (the rest of the code is unchanged)
++    readonly property Item image: viewer.photo
++
++    Connections {
++        target: viewer.photo
+         onStatusChanged: {
+-            if (status === Image.Error) {
++            if (viewer.photo.status === Image.Error) {
+                 if (!container._downloadUrlRequested) {
+                     // Image came from cache but failed to load.
+                     // Refresh access token and try again.
+@@ -98,21 +118,25 @@
+                 }
+             }
+         }
+-        sourceSize {
+-            // No point to load more than this until we implement zooming
+-            width: Math.max(Screen.width, Screen.height)
+-        }
+-        width: _transpose ? parent.height : parent.width
+-        height: _transpose ? parent.width : parent.height
+-        fillMode: Image.PreserveAspectFit
+         onSourceChanged: {
+             if (container.isCurrentItem) {
+-                fullscreenPage.currentSource = source
++                fullscreenPage.currentSource = viewer.photo.source
+                 fullscreenPage.currentAccountId = container.accountId
+             }
+         }
+     }
+ 
++    // bigbob.fun: a photo waiting for its token asks again every 15 s
++    Timer {
++        interval: 15000
++        repeat: true
++        running: container._waitingForDownloadUrl && container.isCurrentItem
++        onTriggered: {
++            console.log("bigbob.fun: CloudImage still no token for", container.imageId, ": new request")
++            container.accessTokensProvider.requestAccessToken(container.accountId)
++        }
++    }
++
+     BusyIndicator {
+         anchors.centerIn: parent
+         size: BusyIndicatorSize.Large
+@@ -129,6 +153,8 @@
+             _failedToDownload = false
+             caching = false
+             var cached = downloader.cached(imageId)
++            console.log("bigbob.fun: CloudImage", imageId, "account", accountId, "cache:", cached,
++                        "directUrl:", directUrl !== "", "network:", fullscreenPage.connectedToNetwork)
+             if (cached != "") {
+                 image.source = cached
+                 return
+@@ -149,19 +175,31 @@
+     }
+ 
+     function requestAccessToken() {
++        console.log("bigbob.fun: CloudImage token request, account", accountId, "for", imageId)
+         _waitingForDownloadUrl = true
+         caching = true
+-        accessTokensProvider.requestAccessToken(accountId)
++        // bigbob.fun: delayed by one event loop turn. A cached token is returned at once,
++        // sometimes before the Connections above are ready (photo being created):
++        // the answer was lost and the photo waited forever.
++        tokenRequestTimer.restart()
++    }
++
++    Timer {
++        id: tokenRequestTimer
++        interval: 0
++        onTriggered: container.accessTokensProvider.requestAccessToken(container.accountId)
+     }
+ 
+     // SocialImageCache will call one of these two methods after the image has been
+     // either dowloaded or download fails.
+     function imageCached(imageFile) {
++        console.log("bigbob.fun: CloudImage cached image", imageId, imageFile)
+         image.source = imageFile
+         caching = false
+     }
+ 
+     function downloadError() {
++        console.log("bigbob.fun: CloudImage download failed", imageId)
+         if (!_downloadUrlRequested) {
+             // Something went wrong. Try to refresh accessToken if that hasn't been done yet.
+             requestAccessToken()

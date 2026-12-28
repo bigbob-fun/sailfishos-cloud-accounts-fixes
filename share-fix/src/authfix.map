@@ -1,0 +1,1 @@
+Qt_5 { global: _ZN21QNetworkAccessManager3putERK15QNetworkRequestRK10QByteArray; _ZN21QNetworkAccessManager4postERK15QNetworkRequestRK10QByteArray; _ZN22MediaTransferInterface9mediaItemEv; local: *; };

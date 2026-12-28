@@ -1,0 +1,7 @@
+RPMS/
+rpmbuild/
+.sfdk/
+*.so
+share-fix/nemo-transfer-engine-authfix
+release/
+build.log

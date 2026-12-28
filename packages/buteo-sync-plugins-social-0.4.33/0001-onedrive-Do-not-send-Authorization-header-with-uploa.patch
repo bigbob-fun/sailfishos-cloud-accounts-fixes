@@ -1,0 +1,32 @@
+From a9e946bcf8f448bc34046be8655f0bbdd3e775ef Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20COLIN?= <bigbob.fun@gmail.com>
+Date: Tue, 3 Nov 2026 10:35:34 +0100
+Subject: [PATCH 1/7] onedrive: Do not send Authorization header with upload
+ session chunks
+
+The uploadUrl returned by createUploadSession is pre-authenticated.
+OneDrive personal accounts reject the chunk PUT with 401 Unauthenticated
+when an Authorization header is included, so backups to personal
+OneDrive accounts always failed with "Unable to transfer the file".
+---
+ src/onedrive/onedrivebackupoperationsyncadaptor.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/onedrive/onedrivebackupoperationsyncadaptor.cpp b/src/onedrive/onedrivebackupoperationsyncadaptor.cpp
+index a7a1d32..9d89463 100644
+--- a/src/onedrive/onedrivebackupoperationsyncadaptor.cpp
++++ b/src/onedrive/onedrivebackupoperationsyncadaptor.cpp
+@@ -898,8 +898,8 @@ void OneDriveBackupOperationSyncAdaptor::uploadData(int accountId, const QString
+         QNetworkRequest req(url);
+         req.setHeader(QNetworkRequest::ContentLengthHeader, data.size());
+         req.setRawHeader(QByteArrayLiteral("Content-Range"), contentRange.toLatin1());
+-        req.setRawHeader(QByteArrayLiteral("Authorization"),
+-                         QByteArrayLiteral("Bearer ") + accessToken.toUtf8());
++        // The upload session URL is pre-authenticated: OneDrive personal accounts reject
++        // the chunk PUT with 401 Unauthenticated when an Authorization header is present.
+         qCDebug(lcSocialPlugin) << "Attempting to upload" << contentRange << "of file:"
+                           << m_localFileInfo.filePath()
+                           << "via request:" << url.toString();
+-- 
+2.50.1
+

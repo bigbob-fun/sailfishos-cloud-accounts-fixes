@@ -1,0 +1,61 @@
+From 076ff6bb8fc37322421d756a8d2a04c1046a1dfe Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20COLIN?= <bigbob.fun@gmail.com>
+Date: Thu, 5 Nov 2026 01:27:20 +0100
+Subject: [PATCH 1/2] abstractimagedownloader: Do not forward the access token
+ on cross-host redirects
+
+The image downloader follows redirects itself and recreated the request
+with the same metadata, so the Authorization header was sent again to the
+redirect target. OneDrive personal accounts redirect /me/drive/items/<id>/content
+to a pre-authenticated my.microsoftpersonalcontent.com URL which rejects
+requests carrying an Authorization header (401 "unauthenticated"), so no
+full-size OneDrive image could be opened in the Gallery.
+
+Drop the accessToken metadata when the redirect points to another host.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/lib/abstractimagedownloader.cpp | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/src/lib/abstractimagedownloader.cpp b/src/lib/abstractimagedownloader.cpp
+index 9e5040a..46a1852 100644
+--- a/src/lib/abstractimagedownloader.cpp
++++ b/src/lib/abstractimagedownloader.cpp
+@@ -28,6 +28,7 @@
+ #include <QtNetwork/QNetworkAccessManager>
+ #include <QtNetwork/QNetworkReply>
+ #include <QtNetwork/QNetworkRequest>
++#include <QtCore/QUrl>
+ 
+ #include <QtDebug>
+ 
+@@ -67,11 +68,24 @@ void AbstractImageDownloaderPrivate::manageStack()
+         ImageInfo *info = stack.takeLast();
+ 
+         QString url = info->url;
++        QVariantMap requestData = info->requestsData.first();
+         if (!info->redirectUrl.isEmpty()) {
+             url = info->redirectUrl;
++            // Do not forward the access token to another host: pre-authenticated
++            // download locations (e.g. OneDrive personal content) reject requests
++            // that also carry an Authorization header.
++            if (QUrl(url).host() != QUrl(info->url).host()) {
++                for (QVariantMap::iterator it = requestData.begin(); it != requestData.end();) {
++                    if (it.key().startsWith(QLatin1String("accessToken"))) {
++                        it = requestData.erase(it);
++                    } else {
++                        ++it;
++                    }
++                }
++            }
+         }
+ 
+-        if (QNetworkReply *reply = q->createReply(url, info->requestsData.first())) {
++        if (QNetworkReply *reply = q->createReply(url, requestData)) {
+             QTimer *timer = new QTimer(q);
+             timer->setInterval(60000);
+             timer->setSingleShot(true);
+-- 
+2.50.1
+

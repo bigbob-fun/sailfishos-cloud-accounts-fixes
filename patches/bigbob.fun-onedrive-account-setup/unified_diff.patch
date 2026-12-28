@@ -1,0 +1,263 @@
+--- a/usr/share/accounts/ui/onedrive.qml
++++ b/usr/share/accounts/ui/onedrive.qml
+@@ -6,10 +6,37 @@
+ AccountCreationAgent {
+     id: root
+ 
++    // bigbob.fun: English, or French when the phone is in French
++    function _tr(en, fr) {
++        return Qt.locale().name.substring(0, 2) === "fr" ? fr : en
++    }
++
+     property Item _oauthPage
++    property Item _emailPage
+     property Item _settingsDialog
+     property QtObject _accountSetup
+     property string _existingUserName
++    property string _email          // bigbob.fun: typed address (lower case), checked before and after signing in
++    property string _errorMessage   // bigbob.fun: detailed error of the identity check
++
++    // bigbob.fun: "jane.doe@example.com" -> "j***.***@*******.com" (first letter, dots, @ and extension kept)
++    function _maskEmail(email) {
++        var at = email.indexOf("@")
++        var local = email.substring(0, at)
++        var domain = email.substring(at + 1)
++        var dot = domain.lastIndexOf(".")
++        return local.charAt(0) + local.substring(1).replace(/[^.]/g, "*") + "@"
++                + domain.substring(0, dot).replace(/[^.]/g, "*") + domain.substring(dot)
++    }
++
++    function _isValidEmail(email) {
++        return /^[^\s@]+@[^\s@]+\.[^\s@.]+$/.test(email)
++    }
++
++    // bigbob.fun: this patch stores the real address as "bigbob.fun_email"
++    function _emailAlreadyUsed(email) {
++        return accountFactory.findAccount("onedrive", "", "bigbob.fun_email", email) !== 0
++    }
+ 
+     function _handleAccountCreated(accountId, responseData) {
+         var props = {
+@@ -24,8 +51,9 @@
+         _accountSetup.error.connect(function() {
+             //: Error which is displayed when the user attempts to create a duplicate OneDrive account
+             //% "You have already added a OneDrive account for user %1."
+-            var duplicateAccountError
+-                    = qsTrId("jolla_settings_accounts_extensions-la-onedrive_duplicate_account").arg(root._existingUserName)
++            var duplicateAccountError = root._errorMessage.length > 0
++                    ? root._errorMessage
++                    : qsTrId("jolla_settings_accounts_extensions-la-onedrive_duplicate_account").arg(root._existingUserName)
+             accountCreationError(duplicateAccountError)
+             _oauthPage.done(false, AccountFactory.BadParametersError, duplicateAccountError)
+         })
+@@ -53,11 +81,78 @@
+ 
+         onStatusChanged: {
+             if (status == PageStatus.Active) {
+-                if (_oauthPage != null) {
+-                    _oauthPage.destroy()
++                if (_emailPage != null) {
++                    _emailPage.destroy()
++                }
++                // bigbob.fun: no visual parent, otherwise PageStack attaches it to root (in the Accounts page)
++                // when it leaves the stack, and its header stays above the account list
++                _emailPage = emailComponent.createObject(null)
++                acceptDestination = _emailPage
++            }
++        }
++    }
++
++    // bigbob.fun: asks for the account address, refuses an existing account BEFORE opening the browser
++    Component {
++        id: emailComponent
++
++        Dialog {
++            id: emailDialog
++
++            property string email: emailField.text.trim().toLowerCase()
++            property bool valid: root._isValidEmail(email)
++            property bool duplicate: valid && root._emailAlreadyUsed(email)
++
++            canAccept: valid && !duplicate
++
++            onStatusChanged: {
++                if (status == PageStatus.Active) {
++                    if (_oauthPage != null) {
++                        _oauthPage.destroy()
++                    }
++                    _oauthPage = oAuthComponent.createObject(root)
++                    acceptDestination = _oauthPage
++                }
++            }
++            onEmailChanged: root._email = email   // bigbob.fun: known before the end of the transition
++            onAccepted: root._email = email
++
++            Column {
++                width: parent.width
++
++                DialogHeader {
++                    acceptText: root._tr("Continue", "Continuer")
++                }
++                Label {
++                    x: Theme.horizontalPageMargin
++                    width: parent.width - 2 * Theme.horizontalPageMargin
++                    wrapMode: Text.Wrap
++                    color: Theme.highlightColor
++                    text: root._tr("Enter the address of the Microsoft account to add. The Microsoft sign-in page "
++                                   + "will then ask you to choose this account.",
++                                   "Saisissez l'adresse du compte Microsoft à ajouter. La page de connexion Microsoft "
++                                   + "vous demandera ensuite de choisir ce compte.")
++                }
++                TextField {
++                    id: emailField
++                    width: parent.width
++                    focus: true
++                    label: root._tr("Microsoft account address", "Adresse du compte Microsoft")
++                    placeholderText: root._tr("name@example.com", "nom@exemple.com")
++                    inputMethodHints: Qt.ImhEmailCharactersOnly | Qt.ImhNoAutoUppercase | Qt.ImhNoPredictiveText
++                    EnterKey.enabled: emailDialog.canAccept
++                    EnterKey.iconSource: "image://theme/icon-m-enter-accept"
++                    EnterKey.onClicked: emailDialog.accept()
++                }
++                Label {
++                    x: Theme.horizontalPageMargin
++                    width: parent.width - 2 * Theme.horizontalPageMargin
++                    wrapMode: Text.Wrap
++                    color: Theme.errorColor
++                    visible: emailDialog.duplicate
++                    text: root._tr("There is already a OneDrive account for %1.",
++                                   "Un compte OneDrive existe déjà pour %1.").arg(root._maskEmail(emailDialog.email))
+                 }
+-                _oauthPage = oAuthComponent.createObject(root)
+-                acceptDestination = _oauthPage
+             }
+         }
+     }
+@@ -96,52 +191,64 @@
+                 }
+             }
+ 
++            // bigbob.fun: on failure the account being created is removed, never an anonymous account
++            function fail(message) {
++                accountSetup.hasSetName = true
++                root._errorMessage = message
++                newAccount.remove()
++                accountSetup.error()
++            }
++
++            // bigbob.fun: apis.live.net/v5.0/me (Live Connect) was closed by Microsoft -> Microsoft Graph /me
+             function getProfileInfo() {
+                 var doc = new XMLHttpRequest()
+                 doc.onreadystatechange = function() {
+-                    if (doc.readyState === XMLHttpRequest.DONE) {
+-                        if (doc.status === 200) {
+-                            var user = JSON.parse(doc.responseText)
+-                            var name = user.name
+-                            var userId = user.id
+-
+-                            if (userId == null) {
+-                                // something went wrong, can't identify user
+-                                accountSetup.error()
+-                                return
+-                            }
+-
+-                            if (name == null) {
+-                                name = ""
+-                            }
+-
+-                            if (accountFactory.findAccount(
+-                                    "onedrive",
+-                                    "",
+-                                    "default_credentials_id",
+-                                    userId) !== 0) {
+-                                // this account already exists. show error dialog.
+-                                hasSetName = true
+-                                root._existingUserName = name
+-                                newAccount.remove()
+-                                accountSetup.error()
+-                                return
+-                            }
+-
+-                            newAccount.setConfigurationValue("", "default_credentials_username", name)
+-                            newAccount.setConfigurationValue("", "default_credentials_id", userId)
+-                            newAccount.displayName = name
+-                            accountSetup.hasSetName = true
+-                            newAccount.sync()
+-                        } else {
+-                            console.log("Failed to query OneDrive user, error: " + doc.status)
+-                            accountSetup.done()
+-                        }
++                    if (doc.readyState !== XMLHttpRequest.DONE) {
++                        return
++                    }
++                    if (doc.status !== 200) {
++                        console.log("bigbob.fun: Microsoft Graph /me failed, status " + doc.status)
++                        fail(root._tr("Microsoft could not identify the account (error %1). The account was not added.",
++                                      "Impossible d'identifier le compte auprès de Microsoft (erreur %1). Le compte n'a pas été ajouté.")
++                             .arg(doc.status))
++                        return
++                    }
++                    var user = JSON.parse(doc.responseText)
++                    var userId = user.id
++                    var mail = (user.mail || "").toLowerCase()
++                    var upn = (user.userPrincipalName || "").toLowerCase()
++                    // the sign-in name of a work account can differ from its mail address: accept both
++                    var email = upn === root._email ? upn : (mail || upn)
++
++                    if (!userId || email.length === 0) {
++                        fail(root._tr("Microsoft did not return the identity of the account. The account was not added.",
++                                      "Microsoft n'a pas renvoyé l'identité du compte. Le compte n'a pas été ajouté."))
++                        return
++                    }
++                    if (email !== root._email) {
++                        fail(root._tr("You signed in as %1 instead of %2. The account was not added.",
++                                      "Vous vous êtes connecté avec %1 au lieu de %2. Le compte n'a pas été ajouté.")
++                             .arg(root._maskEmail(email)).arg(root._maskEmail(root._email)))
++                        return
+                     }
++                    if (accountFactory.findAccount("onedrive", "", "default_credentials_id", userId) !== 0
++                            || root._emailAlreadyUsed(email)) {
++                        root._existingUserName = root._maskEmail(email)
++                        fail("")
++                        return
++                    }
++
++                    var label = root._maskEmail(email)
++                    newAccount.setConfigurationValue("", "default_credentials_username", label)
++                    newAccount.setConfigurationValue("", "default_credentials_id", userId)
++                    newAccount.setConfigurationValue("", "bigbob.fun_email", email)
++                    newAccount.displayName = label
++                    accountSetup.hasSetName = true
++                    newAccount.sync()
+                 }
+ 
+-                var url = "https://apis.live.net/v5.0/me?access_token=" + accessToken
+-                doc.open("GET", url)
++                doc.open("GET", "https://graph.microsoft.com/v1.0/me?$select=id,mail,userPrincipalName")
++                doc.setRequestHeader("Authorization", "Bearer " + accessToken)
+                 doc.send()
+             }
+         }
+@@ -151,10 +258,20 @@
+         id: oAuthComponent
+ 
+         OAuthAccountSetupPage {
+-            Component.onCompleted: {
++            property bool _bigbobFunPrepared
++
++            onStatusChanged: {
++                if (status !== PageStatus.Active || _bigbobFunPrepared) {
++                    return
++                }
++                _bigbobFunPrepared = true
+                 var sessionData = {
+                     "ClientId": keyProvider.storedKey("onedrive", "", "client_id"),
+-                    "ClientSecret": keyProvider.storedKey("onedrive", "", "client_secret")
++                    "ClientSecret": keyProvider.storedKey("onedrive", "", "client_secret"),
++                    // bigbob.fun: User.Read for Graph /me; prompt=select_account so that the Microsoft session
++                    // of the browser is not silently reused; login_hint = typed address
++                    "Scope": ["offline_access", "files.readwrite", "User.Read"],
++                    "ExtraParams": { "prompt": "select_account", "login_hint": root._email }
+                 }
+                 prepareAccountCreation(root.accountProvider, "onedrive-sync", sessionData)
+             }

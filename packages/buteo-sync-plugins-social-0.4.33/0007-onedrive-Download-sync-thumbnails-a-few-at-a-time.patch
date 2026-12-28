@@ -1,0 +1,160 @@
+From 99a2c6dbd6b31d28ba227728d1d15bd280890930 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20COLIN?= <bigbob.fun@gmail.com>
+Date: Fri, 11 Dec 2026 19:32:17 +0100
+Subject: [PATCH 7/7] onedrive: Download sync thumbnails a few at a time
+
+All missing thumbnails were requested at once. The network access manager
+only runs a few requests per host in parallel, but the 60 s reply timeout
+starts when the request is queued, so on accounts with many images most
+thumbnail requests timed out before being sent and only part of the
+thumbnails were stored.
+
+Queue the thumbnail downloads and keep at most four of them running, so
+that each timeout only covers an actual download. A timed out reply is
+now aborted and treated as a failure instead of storing partial data.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../onedriveimagesyncadaptor.cpp              | 61 ++++++++++++++-----
+ .../onedriveimagesyncadaptor.h                |  9 +++
+ 2 files changed, 55 insertions(+), 15 deletions(-)
+
+diff --git a/src/onedrive/onedrive-images/onedriveimagesyncadaptor.cpp b/src/onedrive/onedrive-images/onedriveimagesyncadaptor.cpp
+index 19fc573..fe7163b 100644
+--- a/src/onedrive/onedrive-images/onedriveimagesyncadaptor.cpp
++++ b/src/onedrive/onedrive-images/onedriveimagesyncadaptor.cpp
+@@ -42,6 +42,11 @@
+ #include <QtNetwork/QNetworkAccessManager>
+ #include <QtNetwork/QNetworkReply>
+ 
++// Thumbnails are downloaded a few at a time: each reply gets its own timeout,
++// so queueing all of them at once would let the later ones time out while
++// waiting for a free connection.
++static const int MaxActiveThumbnailRequests = 4;
++
+ OneDriveImageSyncAdaptor::AlbumData::AlbumData()
+ {
+ }
+@@ -131,6 +136,8 @@ void OneDriveImageSyncAdaptor::sync(const QString &dataTypeString, int accountId
+     }
+ 
+     m_thumbnailFiles.clear();
++    m_queuedThumbnails.clear();
++    m_activeThumbnailRequests = 0;
+ 
+     // call superclass impl.
+     OneDriveDataTypeSyncAdaptor::sync(dataTypeString, accountId);
+@@ -478,18 +485,35 @@ QString OneDriveImageSyncAdaptor::thumbnailFilePath(const QString &photoId, cons
+ 
+ void OneDriveImageSyncAdaptor::requestThumbnail(int accountId, const QString &photoId, const QString &thumbnailUrl)
+ {
+-    // pre-authenticated url: no Authorization header
+-    QNetworkRequest req((QUrl(thumbnailUrl)));
+-    QNetworkReply *reply = m_networkAccessManager->get(req);
+-    if (reply) {
+-        reply->setProperty("accountId", accountId);
+-        reply->setProperty("photoId", photoId);
+-        connect(reply, SIGNAL(sslErrors(QList<QSslError>)), this, SLOT(sslErrorsHandler(QList<QSslError>)));
+-        connect(reply, SIGNAL(finished()), this, SLOT(thumbnailFinishedHandler()));
+-        incrementSemaphore(accountId);
+-        setupReplyTimeout(accountId, reply);
+-    } else {
+-        qCWarning(lcSocialPlugin) << "unable to request thumbnail for OneDrive image" << photoId;
++    // keep the sync busy until the queued thumbnail has been handled
++    incrementSemaphore(accountId);
++    m_queuedThumbnails.append({ accountId, photoId, thumbnailUrl });
++    startQueuedThumbnails();
++}
++
++void OneDriveImageSyncAdaptor::startQueuedThumbnails()
++{
++    while (m_activeThumbnailRequests < MaxActiveThumbnailRequests && !m_queuedThumbnails.isEmpty()) {
++        const ThumbnailRequest request = m_queuedThumbnails.takeFirst();
++        if (syncAborted()) {
++            decrementSemaphore(request.accountId);
++            continue;
++        }
++
++        // pre-authenticated url: no Authorization header
++        QNetworkRequest req((QUrl(request.thumbnailUrl)));
++        QNetworkReply *reply = m_networkAccessManager->get(req);
++        if (reply) {
++            reply->setProperty("accountId", request.accountId);
++            reply->setProperty("photoId", request.photoId);
++            connect(reply, SIGNAL(sslErrors(QList<QSslError>)), this, SLOT(sslErrorsHandler(QList<QSslError>)));
++            connect(reply, SIGNAL(finished()), this, SLOT(thumbnailFinishedHandler()));
++            setupReplyTimeout(request.accountId, reply);
++            ++m_activeThumbnailRequests;
++        } else {
++            qCWarning(lcSocialPlugin) << "unable to request thumbnail for OneDrive image" << request.photoId;
++            decrementSemaphore(request.accountId);
++        }
+     }
+ }
+ 
+@@ -499,19 +523,24 @@ void OneDriveImageSyncAdaptor::thumbnailFinishedHandler()
+     const int accountId = reply->property("accountId").toInt();
+     const QString photoId = reply->property("photoId").toString();
+     const QNetworkReply::NetworkError error = reply->error();
++    const bool timedOut = reply->property("isError").toBool();
+     const int httpCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+-    const QByteArray data = reply->readAll();
++    const QByteArray data = timedOut ? QByteArray() : reply->readAll();
+     disconnect(reply);
++    if (timedOut) {
++        reply->abort();
++    }
+     reply->deleteLater();
+     removeReplyTimeout(accountId, reply);
+ 
+     static const QMimeDatabase mimeDatabase;
+     const QString mimeType = mimeDatabase.mimeTypeForData(data).name();
+-    if (error != QNetworkReply::NoError || data.isEmpty()
++    if (error != QNetworkReply::NoError || timedOut || data.isEmpty()
+             || !mimeType.startsWith(QStringLiteral("image/"))) {
+         // not fatal: the gallery downloads it on demand from the stable url
+         qCWarning(lcSocialPlugin) << "unable to download thumbnail for OneDrive image" << photoId
+-                                  << "error:" << error << "HTTP code:" << httpCode;
++                                  << "error:" << error << "HTTP code:" << httpCode
++                                  << "timed out:" << timedOut;
+     } else {
+         const QString path = thumbnailFilePath(photoId, mimeType);
+         QDir().mkpath(QFileInfo(path).absolutePath());
+@@ -524,5 +553,7 @@ void OneDriveImageSyncAdaptor::thumbnailFinishedHandler()
+         }
+     }
+ 
++    --m_activeThumbnailRequests;
++    startQueuedThumbnails();
+     decrementSemaphore(accountId);
+ }
+diff --git a/src/onedrive/onedrive-images/onedriveimagesyncadaptor.h b/src/onedrive/onedrive-images/onedriveimagesyncadaptor.h
+index c7c25e3..215d5ad 100644
+--- a/src/onedrive/onedrive-images/onedriveimagesyncadaptor.h
++++ b/src/onedrive/onedrive-images/onedriveimagesyncadaptor.h
+@@ -57,6 +57,7 @@ private:
+     void requestResource(int accountId, const QString &accessToken, const QString &onedriveResource = QString());
+     void requestNextLink(int accountId, const QString &accessToken, const QString &nextLink, bool isDefaultResource);
+     void requestThumbnail(int accountId, const QString &photoId, const QString &thumbnailUrl);
++    void startQueuedThumbnails();
+     static QString thumbnailFilePath(const QString &photoId, const QString &mimeType);
+ 
+ private Q_SLOTS:
+@@ -123,6 +124,14 @@ private:
+     QStringList m_removedImages;
+     QMap<QString, QString> m_thumbnailFiles; // photoId -> cached thumbnail file to record
+ 
++    struct ThumbnailRequest {
++        int accountId;
++        QString photoId;
++        QString thumbnailUrl;
++    };
++    QList<ThumbnailRequest> m_queuedThumbnails;
++    int m_activeThumbnailRequests = 0;
++
+     QString m_userId;
+     QString m_userDisplayName;
+ 
+-- 
+2.50.1
+

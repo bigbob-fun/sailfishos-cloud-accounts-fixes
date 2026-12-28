@@ -1,0 +1,945 @@
+--- a/usr/lib64/qt5/qml/Sailfish/TransferEngine/ShareFilePreview.qml
++++ b/usr/lib64/qt5/qml/Sailfish/TransferEngine/ShareFilePreview.qml
+@@ -51,6 +51,10 @@
+     property alias remoteDirName: targetFolderLabel.text
+     property alias remoteDirReadOnly: targetFolderLabel.readOnly
+     property alias fileInfo: fileInfo
++    // bigbob.fun: optional component shown under the destination folder (folder browser)
++    property Component remoteDirBrowser
++    // bigbob.fun: real folder when it differs from the label shown (Dropbox), read by onedrive-share-authfix
++    property string remoteDirTarget
+ 
+     property alias imageScaleVisible: scaleComboBox.visible
+     property alias descriptionVisible: descriptionTextField.visible
+@@ -59,6 +63,20 @@
+     property bool metadataStripped
+ 
+     property real _scalePercent: 1.0
++
++    // bigbob.fun: starts the share, can be called by the plugin ("Share here" button)
++    function share() {
++        sailfishTransfer.metadataStripped = !metaDataSwitch.checked
++        sailfishTransfer.userData = {
++            "description": descriptionTextField.text,
++            "accountId": sailfishTransfer.transferMethodInfo.accountId,
++            "scalePercent": root._scalePercent,
++            "remoteDirName": root.remoteDirName,
++            "bigbob.fun_remoteDir": root.remoteDirTarget,
++        }
++        sailfishTransfer.start()
++        shareAction.done()
++    }
+     readonly property bool _isPortrait: __silica_applicationwindow_instance.orientation === Qt.PortraitOrientation
+                                         || __silica_applicationwindow_instance.orientation === Qt.InvertedPortraitOrientation
+ 
+@@ -153,6 +171,13 @@
+             placeholderText: label
+         }
+ 
++        // bigbob.fun: folder browser given by the sharing plugin
++        Loader {
++            width: parent.width
++            active: !!root.remoteDirBrowser
++            sourceComponent: root.remoteDirBrowser
++        }
++
+         Item {
+             x: root._isPortrait ? Theme.horizontalPageMargin : Theme.paddingLarge
+             width: parent.width - x - Theme.horizontalPageMargin
+@@ -260,17 +285,7 @@
+             //% "Share"
+             text: qsTrId("sailfishshare-la-share")
+ 
+-            onClicked: {
+-                sailfishTransfer.metadataStripped = !metaDataSwitch.checked
+-                sailfishTransfer.userData = {
+-                    "description": descriptionTextField.text,
+-                    "accountId": sailfishTransfer.transferMethodInfo.accountId,
+-                    "scalePercent": root._scalePercent,
+-                    "remoteDirName": root.remoteDirName,
+-                }
+-                sailfishTransfer.start()
+-                shareAction.done()
+-            }
++            onClicked: root.share()
+         }
+     }
+ }
+--- a/usr/share/nemo-transferengine/plugins/sharing/DropboxShareImage.qml
++++ b/usr/share/nemo-transferengine/plugins/sharing/DropboxShareImage.qml
+@@ -6,17 +6,435 @@
+ **
+ ** License: Proprietary.
+ **
++** bigbob.fun: choice of the Dropbox destination folder (browse, create).
++** The chosen folder goes into userData["bigbob.fun_remoteDir"] (remoteDirTarget);
++** onedrive-share-authfix >= 1.2.0 rewrites the upload path. The last choice is remembered per account.
++** If the Dropbox app of Jolla is limited to its own folder, the root shown is "Apps/Sailfish OS".
++**
+ ****************************************************************************************/
+ import QtQuick 2.6
+ import Sailfish.Silica 1.0
++import Sailfish.Accounts 1.0
+ import Sailfish.TransferEngine 1.0
++import org.nemomobile.socialcache 1.0
++import com.jolla.settings.accounts 1.0
+ 
+ ShareFilePreview {
+     id: root
+ 
++    // bigbob.fun: English, or French when the phone is in French
++    function _tr(en, fr) {
++        return Qt.locale().name.substring(0, 2) === "fr" ? fr : en
++    }
++
+     imageScaleVisible: false
+     descriptionVisible: false
+     metaDataSwitchVisible: false
+ 
+-    remoteDirName: "/Apps/Sailfish OS/Pictures"
++    readonly property string cameraRollLabel: "/Apps/Sailfish OS/Pictures"   // stock destination
++    readonly property string _configKey: "bigbob.fun_share_dir"
++    readonly property string _service: "dropbox-sharing"
++
++    remoteDirName: cameraRollLabel
++    remoteDirBrowser: browserComponent
++
++    property string _token
++    property bool _savedLoaded
++    property bool _tokenRequested
++    property bool _pendingLoad
++    property string _browsePath: "/"
++    property bool _expanded
++    property bool _loading
++    property string _error
++
++    function _encodePath(p) {
++        return p.split("/").map(function(s) { return encodeURIComponent(s) }).join("/")
++    }
++
++    function _displayPath(p) {
++        return p === "/" ? "Dropbox" : "Dropbox" + p.split("/").join(" › ")
++    }
++
++    function _parent(p) {
++        var i = p.lastIndexOf("/")
++        return i <= 0 ? "/" : p.substring(0, i)
++    }
++
++    function _child(name) {
++        return (_browsePath === "/" ? "" : _browsePath) + "/" + name
++    }
++
++    function _accountUsable() {
++        return account.status !== Account.Initializing && account.status !== Account.Invalid
++                && account.status !== Account.Error
++    }
++
++    function _saveDir(p) {
++        if (!_accountUsable()) {
++            console.warn("bigbob.fun share-folder: account not ready (status", account.status, "), folder not remembered")
++            return
++        }
++        var v = root.remoteDirTarget
++        account.setConfigurationValue(_service, _configKey, v)
++        account.blockingSync()
++        console.log("bigbob.fun share-folder (Dropbox): folder remembered for account", account.identifier, ":", v)
++    }
++
++    // "Share here": picks the folder shown, remembers it and starts the upload in one tap
++    function _shareHere(p) {
++        root._setTarget(p)
++        root._expanded = false
++        root.share()   // remembered in Connections onDone
++    }
++
++    // p = "" : stock destination; otherwise the chosen folder ("/" = accessible root)
++    function _setTarget(p) {
++        root.remoteDirTarget = (p === root.cameraRollLabel) ? "" : p
++        root.remoteDirName = root.remoteDirTarget === "" ? root.cameraRollLabel : _displayPath(p)
++    }
++
++    property bool _creating
++    property string _createError
++
++    // creates a subfolder in the folder shown, then opens it
++    function _createFolder(name) {
++        name = String(name).trim()
++        if (name === "" || /[\\/:*?"<>|]/.test(name)) {
++            _createError = root._tr("Invalid folder name", "Nom de dossier invalide")
++            return
++        }
++        _creating = true
++        _createError = ""
++        var forPath = _browsePath
++        var url = "https://api.dropboxapi.com/2/files/create_folder_v2"
++        var xhr = new XMLHttpRequest()
++        xhr.onreadystatechange = function() {
++            if (xhr.readyState !== XMLHttpRequest.DONE)
++                return
++            root._creating = false
++            if (xhr.status === 200) {
++                root._newFolderOpen = false
++                root._load((forPath === "/" ? "" : forPath) + "/" + name)
++            } else if (xhr.status === 409 && xhr.responseText.indexOf("conflict") >= 0) {
++                root._createError = root._tr("This folder already exists", "Ce dossier existe déjà")
++            } else {
++                root._createError = root._tr("Error %1 while creating the folder", "Erreur %1 à la création du dossier").arg(xhr.status)
++                console.warn("bigbob.fun share-folder: create", xhr.status, xhr.responseText.substring(0, 200))
++            }
++        }
++        xhr.open("POST", url)
++        xhr.setRequestHeader("Authorization", "Bearer " + root._token)
++        xhr.setRequestHeader("Content-Type", "application/json")
++        xhr.send(JSON.stringify({ "path": (forPath === "/" ? "" : forPath) + "/" + name, "autorename": false }))
++    }
++
++    property bool _newFolderOpen
++
++    function _requestToken() {
++        if (_tokenRequested || !_accountUsable())
++            return
++        _tokenRequested = true
++        var params = account.signInParameters(_service)
++        params.setParameter("ClientSecret", storedKeys.storedKey("dropbox", "dropbox-sharing", "client_secret"))
++        params.setParameter("ClientId", storedKeys.storedKey("dropbox", "dropbox-sharing", "client_id"))
++        params.setParameter("UiPolicy", SignInParameters.NoUserInteractionPolicy)
++        account.signIn("Jolla", "Jolla", params)
++    }
++
++    function _load(p, retried) {
++        _browsePath = p
++        _error = ""
++        folderModel.clear()
++        if (_token === "") {
++            _pendingLoad = true
++            _loading = true
++            _requestToken()
++            return
++        }
++        _loading = true
++        _fetch("https://api.dropboxapi.com/2/files/list_folder",
++               { "path": p === "/" ? "" : p, "limit": 2000 }, p, [], !!retried)
++    }
++
++    function _fetch(url, body, forPath, acc, retried) {
++        var xhr = new XMLHttpRequest()
++        xhr.onreadystatechange = function() {
++            if (xhr.readyState !== XMLHttpRequest.DONE || forPath !== root._browsePath)
++                return
++            if (xhr.status === 401 && !retried) {
++                // expired token: ask for a new one and reload
++                root._token = ""
++                root._tokenRequested = false
++                root._load(forPath, true)
++                return
++            }
++            if (xhr.status !== 200) {
++                root._loading = false
++                root._error = root._tr("Error %1 while listing the folders", "Erreur %1 en listant les dossiers").arg(xhr.status)
++                console.warn("bigbob.fun share-folder:", xhr.status, xhr.responseText.substring(0, 200))
++                return
++            }
++            var data = JSON.parse(xhr.responseText)
++            var items = data.entries || []
++            for (var i = 0; i < items.length; ++i) {
++                if (items[i][".tag"] === "folder")
++                    acc.push(items[i].name)
++            }
++            if (data.has_more) {
++                root._fetch("https://api.dropboxapi.com/2/files/list_folder/continue",
++                            { "cursor": data.cursor }, forPath, acc, retried)
++                return
++            }
++            acc.sort(function(a, b) { return a.toLowerCase().localeCompare(b.toLowerCase()) })
++            for (var j = 0; j < acc.length; ++j)
++                folderModel.append({ "name": acc[j] })
++            root._loading = false
++        }
++        xhr.open("POST", url)
++        xhr.setRequestHeader("Authorization", "Bearer " + root._token)
++        xhr.setRequestHeader("Content-Type", "application/json")
++        xhr.send(JSON.stringify(body))
++    }
++
++    ListModel { id: folderModel }
++
++    // remembers the folder used (or forgets it for the stock one) at each share, bottom button included
++    Connections {
++        target: root.shareAction || null
++        onDone: root._saveDir(root.remoteDirName)
++    }
++
++    StoredKeyProvider { id: storedKeys }
++
++    Account {
++        id: account
++
++        identifier: root.sailfishTransfer.transferMethodInfo.accountId
++
++        onStatusChanged: {
++            if (status === Account.Initialized && !root._savedLoaded) {
++                root._savedLoaded = true
++                var saved = configurationValues(root._service)[root._configKey]
++                if (saved !== undefined && String(saved).charAt(0) === "/")
++                    root._setTarget(String(saved))
++                if (root._pendingLoad)
++                    root._requestToken()
++            }
++        }
++
++        onSignInResponse: {
++            root._token = data["AccessToken"] || ""
++            if (root._token === "") {
++                root._loading = false
++                root._error = root._tr("No Dropbox token", "Pas de jeton Dropbox")
++                root._tokenRequested = false
++            } else if (root._pendingLoad) {
++                root._pendingLoad = false
++                root._load(root._browsePath)
++            }
++        }
++
++        onSignInError: {
++            root._loading = false
++            root._tokenRequested = false
++            root._error = root._tr("Cannot sign in to Dropbox: ", "Connexion Dropbox impossible : ") + message
++            console.warn("bigbob.fun share-folder: signInError", errorType, message)
++        }
++    }
++
++    Component {
++        id: browserComponent
++
++        Column {
++            width: parent ? parent.width : 0
++
++            BackgroundItem {
++                id: toggle
++                width: parent.width
++                height: Theme.itemSizeSmall
++                onClicked: {
++                    root._expanded = !root._expanded
++                    if (root._expanded)
++                        root._load(root.remoteDirTarget !== "" ? root.remoteDirTarget : "/")
++                }
++
++                HighlightImage {
++                    id: toggleIcon
++                    x: Theme.horizontalPageMargin
++                    anchors.verticalCenter: parent.verticalCenter
++                    source: "image://theme/icon-m-file-folder"
++                    highlighted: toggle.highlighted
++                }
++                Label {
++                    anchors {
++                        left: toggleIcon.right; leftMargin: Theme.paddingMedium
++                        right: parent.right; rightMargin: Theme.horizontalPageMargin
++                        verticalCenter: parent.verticalCenter
++                    }
++                    text: root._expanded ? root._tr("Hide the folders", "Masquer les dossiers") : root._tr("Browse the Dropbox folders…", "Parcourir les dossiers Dropbox…")
++                    color: toggle.highlighted ? Theme.highlightColor : Theme.primaryColor
++                    truncationMode: TruncationMode.Fade
++                }
++            }
++
++            Column {
++                width: parent.width
++                visible: root._expanded
++
++                SectionHeader {
++                    text: root._displayPath(root._browsePath)
++                    wrapMode: Text.Wrap
++                }
++
++                Button {
++                    anchors.horizontalCenter: parent.horizontalCenter
++                    text: root._tr("Share here", "Partager ici")
++                    enabled: !root._loading && root._error === ""
++                    onClicked: root._shareHere(root._browsePath)
++                }
++
++                Item { width: 1; height: Theme.paddingSmall }
++
++                BackgroundItem {
++                    id: newFolderItem
++                    width: parent.width
++                    height: Theme.itemSizeSmall
++                    enabled: !root._loading && root._error === "" && root._token !== ""
++                    onClicked: {
++                        root._newFolderOpen = !root._newFolderOpen
++                        root._createError = ""
++                        if (root._newFolderOpen)
++                            newFolderField.forceActiveFocus()
++                    }
++                    HighlightImage {
++                        id: newFolderIcon
++                        x: Theme.horizontalPageMargin
++                        anchors.verticalCenter: parent.verticalCenter
++                        source: "image://theme/icon-m-add"
++                        highlighted: newFolderItem.highlighted
++                    }
++                    Label {
++                        anchors {
++                            left: newFolderIcon.right; leftMargin: Theme.paddingMedium
++                            right: parent.right; rightMargin: Theme.horizontalPageMargin
++                            verticalCenter: parent.verticalCenter
++                        }
++                        text: root._tr("New folder here", "Nouveau dossier ici")
++                        color: newFolderItem.highlighted ? Theme.highlightColor
++                             : (newFolderItem.enabled ? Theme.primaryColor : Theme.secondaryColor)
++                    }
++                }
++
++                TextField {
++                    id: newFolderField
++                    width: parent.width
++                    visible: root._newFolderOpen
++                    enabled: !root._creating
++                    placeholderText: root._tr("Name of the new folder", "Nom du nouveau dossier")
++                    label: root._createError !== "" ? root._createError : root._tr("Enter to create and open", "Valider pour créer et ouvrir")
++                    errorHighlight: root._createError !== ""
++                    EnterKey.enabled: text.trim().length > 0 && !root._creating
++                    EnterKey.iconSource: "image://theme/icon-m-enter-accept"
++                    EnterKey.onClicked: root._createFolder(text)
++                    onVisibleChanged: if (!visible) text = ""
++                }
++
++                BusyIndicator {
++                    anchors.horizontalCenter: parent.horizontalCenter
++                    running: root._creating
++                    visible: running
++                    size: BusyIndicatorSize.Small
++                }
++
++                Item { width: 1; height: Theme.paddingMedium }
++
++                BackgroundItem {
++                    id: rollItem
++                    width: parent.width
++                    height: Theme.itemSizeSmall
++                    visible: root._browsePath === "/"
++                    onClicked: root._shareHere(root.cameraRollLabel)
++                    Label {
++                        x: Theme.horizontalPageMargin
++                        width: parent.width - 2*Theme.horizontalPageMargin
++                        anchors.verticalCenter: parent.verticalCenter
++                        text: root._tr("Share to Pictures (stock folder)", "Partager dans Pictures (dossier Jolla par défaut)")
++                        color: rollItem.highlighted ? Theme.highlightColor : Theme.secondaryColor
++                        truncationMode: TruncationMode.Fade
++                    }
++                }
++
++                BackgroundItem {
++                    id: upItem
++                    width: parent.width
++                    height: Theme.itemSizeSmall
++                    visible: root._browsePath !== "/"
++                    onClicked: root._load(root._parent(root._browsePath))
++                    HighlightImage {
++                        id: upIcon
++                        x: Theme.horizontalPageMargin
++                        anchors.verticalCenter: parent.verticalCenter
++                        source: "image://theme/icon-m-back"
++                        highlighted: upItem.highlighted
++                    }
++                    Label {
++                        anchors {
++                            left: upIcon.right; leftMargin: Theme.paddingMedium
++                            right: parent.right; rightMargin: Theme.horizontalPageMargin
++                            verticalCenter: parent.verticalCenter
++                        }
++                        text: root._tr("Parent folder", "Dossier parent")
++                        color: upItem.highlighted ? Theme.highlightColor : Theme.primaryColor
++                    }
++                }
++
++                BusyIndicator {
++                    anchors.horizontalCenter: parent.horizontalCenter
++                    running: root._loading
++                    visible: running
++                    size: BusyIndicatorSize.Medium
++                }
++
++                Label {
++                    x: Theme.horizontalPageMargin
++                    width: parent.width - 2*Theme.horizontalPageMargin
++                    visible: text.length > 0
++                    text: root._error !== "" ? root._error
++                          : (!root._loading && folderModel.count === 0 ? root._tr("No subfolder", "Aucun sous-dossier") : "")
++                    color: Theme.secondaryHighlightColor
++                    wrapMode: Text.Wrap
++                    font.pixelSize: Theme.fontSizeSmall
++                }
++
++                Repeater {
++                    model: folderModel
++                    delegate: BackgroundItem {
++                        id: folderItem
++                        width: parent.width
++                        height: Theme.itemSizeSmall
++                        onClicked: root._load(root._child(model.name))
++                        HighlightImage {
++                            id: folderIcon
++                            x: Theme.horizontalPageMargin
++                            anchors.verticalCenter: parent.verticalCenter
++                            source: "image://theme/icon-m-file-folder"
++                            highlighted: folderItem.highlighted
++                        }
++                        Label {
++                            anchors {
++                                left: folderIcon.right; leftMargin: Theme.paddingMedium
++                                right: parent.right; rightMargin: Theme.horizontalPageMargin
++                                verticalCenter: parent.verticalCenter
++                            }
++                            text: model.name
++                            color: folderItem.highlighted ? Theme.highlightColor : Theme.primaryColor
++                            truncationMode: TruncationMode.Fade
++                        }
++                    }
++                }
++
++                Item { width: 1; height: Theme.paddingLarge }
++            }
++        }
++    }
+ }
+--- a/usr/share/nemo-transferengine/plugins/sharing/OneDriveShareImage.qml
++++ b/usr/share/nemo-transferengine/plugins/sharing/OneDriveShareImage.qml
+@@ -6,15 +6,26 @@
+ **
+ ** License: Proprietary.
+ **
++** bigbob.fun: choice of the OneDrive destination folder (browse, create).
++** The chosen path ("/" = root, "/Documents/Invoices"...) goes into userData.remoteDirName;
++** onedrive-share-authfix >= 1.1.0 sends the upload there. The last choice is remembered per account.
++**
+ ****************************************************************************************/
+ import QtQuick 2.6
+ import Sailfish.Silica 1.0
++import Sailfish.Accounts 1.0
+ import Sailfish.TransferEngine 1.0
+ import Sailfish.TransferEngine.Plugins 1.0     // load plugin translations
++import org.nemomobile.socialcache 1.0
+ 
+ ShareFilePreview {
+     id: root
+ 
++    // bigbob.fun: English, or French when the phone is in French
++    function _tr(en, fr) {
++        return Qt.locale().name.substring(0, 2) === "fr" ? fr : en
++    }
++
+     imageScaleVisible: false
+     descriptionVisible: false
+     metaDataSwitchVisible: false
+@@ -22,5 +33,408 @@
+     //: Target folder in OneDrive. OneDrive has a special folder called Camera Roll
+     //: where images are upload. Localization should match that.
+     //% "Camera Roll"
+-    remoteDirName: qsTrId("webshare-la-onedrive-uploads-videos")
++    readonly property string cameraRollLabel: qsTrId("webshare-la-onedrive-uploads-videos")
++    readonly property string _configKey: "bigbob.fun_share_dir"
++
++    remoteDirName: cameraRollLabel
++    remoteDirBrowser: browserComponent
++
++    property string _token
++    property bool _savedLoaded
++    property bool _tokenRequested
++    property bool _pendingLoad
++    property string _browsePath: "/"
++    property bool _expanded
++    property bool _loading
++    property string _error
++
++    function _encodePath(p) {
++        return p.split("/").map(function(s) { return encodeURIComponent(s) }).join("/")
++    }
++
++    function _displayPath(p) {
++        return p === "/" ? "OneDrive" : "OneDrive" + p.split("/").join(" › ")
++    }
++
++    function _parent(p) {
++        var i = p.lastIndexOf("/")
++        return i <= 0 ? "/" : p.substring(0, i)
++    }
++
++    function _child(name) {
++        return (_browsePath === "/" ? "" : _browsePath) + "/" + name
++    }
++
++    function _accountUsable() {
++        return account.status !== Account.Initializing && account.status !== Account.Invalid
++                && account.status !== Account.Error
++    }
++
++    function _saveDir(p) {
++        if (!_accountUsable()) {
++            console.warn("bigbob.fun share-folder: account not ready (status", account.status, "), folder not remembered")
++            return
++        }
++        var v = String(p).charAt(0) === "/" ? p : ""
++        account.setConfigurationValue("onedrive-sharing", _configKey, v)
++        account.blockingSync()
++        console.log("bigbob.fun share-folder: folder remembered for account", account.identifier, ":", v)
++    }
++
++    // "Share here": picks the folder shown, remembers it and starts the upload in one tap
++    function _shareHere(p) {
++        root.remoteDirName = p
++        root._expanded = false
++        root.share()   // remembered in Connections onDone
++    }
++
++    function _choose(p) {
++        root.remoteDirName = p
++        root._expanded = false
++    }
++
++    property bool _creating
++    property string _createError
++
++    // creates a subfolder in the folder shown, then opens it
++    function _createFolder(name) {
++        name = String(name).trim()
++        if (name === "" || /[\\/:*?"<>|#%]/.test(name)) {
++            _createError = root._tr("Invalid folder name", "Nom de dossier invalide")
++            return
++        }
++        _creating = true
++        _createError = ""
++        var forPath = _browsePath
++        var url = "https://graph.microsoft.com/v1.0/me/drive/"
++                + (forPath === "/" ? "root" : "root:" + _encodePath(forPath) + ":") + "/children"
++        var xhr = new XMLHttpRequest()
++        xhr.onreadystatechange = function() {
++            if (xhr.readyState !== XMLHttpRequest.DONE)
++                return
++            root._creating = false
++            if (xhr.status === 201 || xhr.status === 200) {
++                root._newFolderOpen = false
++                root._load((forPath === "/" ? "" : forPath) + "/" + name)
++            } else if (xhr.status === 409) {
++                root._createError = root._tr("This folder already exists", "Ce dossier existe déjà")
++            } else {
++                root._createError = root._tr("Error %1 while creating the folder", "Erreur %1 à la création du dossier").arg(xhr.status)
++                console.warn("bigbob.fun share-folder: create", xhr.status, xhr.responseText.substring(0, 200))
++            }
++        }
++        xhr.open("POST", url)
++        xhr.setRequestHeader("Authorization", "Bearer " + root._token)
++        xhr.setRequestHeader("Content-Type", "application/json")
++        xhr.send(JSON.stringify({ "name": name, "folder": {}, "@microsoft.graph.conflictBehavior": "fail" }))
++    }
++
++    property bool _newFolderOpen
++
++    function _requestToken() {
++        if (_tokenRequested || !_accountUsable())
++            return
++        _tokenRequested = true
++        var params = account.signInParameters("onedrive-sharing")
++        params.setParameter("ClientId", keys.oneDriveClientId)
++        params.setParameter("UiPolicy", SignInParameters.NoUserInteractionPolicy)
++        account.signIn("Jolla", "Jolla", params)
++    }
++
++    function _load(p, retried) {
++        _browsePath = p
++        _error = ""
++        folderModel.clear()
++        if (_token === "") {
++            _pendingLoad = true
++            _loading = true
++            _requestToken()
++            return
++        }
++        _loading = true
++        var url = "https://graph.microsoft.com/v1.0/me/drive/"
++                + (p === "/" ? "root" : "root:" + _encodePath(p) + ":")
++                + "/children?$select=name,folder&$top=999"
++        _fetch(url, p, [], !!retried)
++    }
++
++    function _fetch(url, forPath, acc, retried) {
++        var xhr = new XMLHttpRequest()
++        xhr.onreadystatechange = function() {
++            if (xhr.readyState !== XMLHttpRequest.DONE || forPath !== root._browsePath)
++                return
++            if (xhr.status === 401 && !retried) {
++                // expired token: ask for a new one and reload
++                root._token = ""
++                root._tokenRequested = false
++                root._load(forPath, true)
++                return
++            }
++            if (xhr.status !== 200) {
++                root._loading = false
++                root._error = root._tr("Error %1 while listing the folders", "Erreur %1 en listant les dossiers").arg(xhr.status)
++                console.warn("bigbob.fun share-folder:", xhr.status, xhr.responseText.substring(0, 200))
++                return
++            }
++            var data = JSON.parse(xhr.responseText)
++            var items = data.value || []
++            for (var i = 0; i < items.length; ++i) {
++                if (items[i].folder !== undefined)
++                    acc.push(items[i].name)
++            }
++            if (data["@odata.nextLink"]) {
++                root._fetch(data["@odata.nextLink"], forPath, acc, retried)
++                return
++            }
++            acc.sort(function(a, b) { return a.toLowerCase().localeCompare(b.toLowerCase()) })
++            for (var j = 0; j < acc.length; ++j)
++                folderModel.append({ "name": acc[j] })
++            root._loading = false
++        }
++        xhr.open("GET", url)
++        xhr.setRequestHeader("Authorization", "Bearer " + root._token)
++        xhr.send()
++    }
++
++    ListModel { id: folderModel }
++
++    // remembers the folder used (or forgets it for the stock one) at each share, bottom button included
++    Connections {
++        target: root.shareAction || null
++        onDone: root._saveDir(root.remoteDirName)
++    }
++
++    KeyProviderHelper { id: keys }
++
++    Account {
++        id: account
++
++        identifier: root.sailfishTransfer.transferMethodInfo.accountId
++
++        onStatusChanged: {
++            if (status === Account.Initialized && !root._savedLoaded) {
++                root._savedLoaded = true
++                var saved = configurationValues("onedrive-sharing")[root._configKey]
++                if (saved !== undefined && String(saved).charAt(0) === "/")
++                    root.remoteDirName = String(saved)
++                if (root._pendingLoad)
++                    root._requestToken()
++            }
++        }
++
++        onSignInResponse: {
++            root._token = data["AccessToken"] || ""
++            if (root._token === "") {
++                root._loading = false
++                root._error = root._tr("No OneDrive token", "Pas de jeton OneDrive")
++                root._tokenRequested = false
++            } else if (root._pendingLoad) {
++                root._pendingLoad = false
++                root._load(root._browsePath)
++            }
++        }
++
++        onSignInError: {
++            root._loading = false
++            root._tokenRequested = false
++            root._error = root._tr("Cannot sign in to OneDrive: ", "Connexion OneDrive impossible : ") + message
++            console.warn("bigbob.fun share-folder: signInError", errorType, message)
++        }
++    }
++
++    Component {
++        id: browserComponent
++
++        Column {
++            width: parent ? parent.width : 0
++
++            BackgroundItem {
++                id: toggle
++                width: parent.width
++                height: Theme.itemSizeSmall
++                onClicked: {
++                    root._expanded = !root._expanded
++                    if (root._expanded)
++                        root._load(root.remoteDirName.charAt(0) === "/" ? root.remoteDirName : "/")
++                }
++
++                HighlightImage {
++                    id: toggleIcon
++                    x: Theme.horizontalPageMargin
++                    anchors.verticalCenter: parent.verticalCenter
++                    source: "image://theme/icon-m-file-folder"
++                    highlighted: toggle.highlighted
++                }
++                Label {
++                    anchors {
++                        left: toggleIcon.right; leftMargin: Theme.paddingMedium
++                        right: parent.right; rightMargin: Theme.horizontalPageMargin
++                        verticalCenter: parent.verticalCenter
++                    }
++                    text: root._expanded ? root._tr("Hide the folders", "Masquer les dossiers") : root._tr("Browse the OneDrive folders…", "Parcourir les dossiers OneDrive…")
++                    color: toggle.highlighted ? Theme.highlightColor : Theme.primaryColor
++                    truncationMode: TruncationMode.Fade
++                }
++            }
++
++            Column {
++                width: parent.width
++                visible: root._expanded
++
++                SectionHeader {
++                    text: root._displayPath(root._browsePath)
++                    wrapMode: Text.Wrap
++                }
++
++                Button {
++                    anchors.horizontalCenter: parent.horizontalCenter
++                    text: root._tr("Share here", "Partager ici")
++                    enabled: !root._loading && root._error === ""
++                    onClicked: root._shareHere(root._browsePath)
++                }
++
++                Item { width: 1; height: Theme.paddingSmall }
++
++                BackgroundItem {
++                    id: newFolderItem
++                    width: parent.width
++                    height: Theme.itemSizeSmall
++                    enabled: !root._loading && root._error === "" && root._token !== ""
++                    onClicked: {
++                        root._newFolderOpen = !root._newFolderOpen
++                        root._createError = ""
++                        if (root._newFolderOpen)
++                            newFolderField.forceActiveFocus()
++                    }
++                    HighlightImage {
++                        id: newFolderIcon
++                        x: Theme.horizontalPageMargin
++                        anchors.verticalCenter: parent.verticalCenter
++                        source: "image://theme/icon-m-add"
++                        highlighted: newFolderItem.highlighted
++                    }
++                    Label {
++                        anchors {
++                            left: newFolderIcon.right; leftMargin: Theme.paddingMedium
++                            right: parent.right; rightMargin: Theme.horizontalPageMargin
++                            verticalCenter: parent.verticalCenter
++                        }
++                        text: root._tr("New folder here", "Nouveau dossier ici")
++                        color: newFolderItem.highlighted ? Theme.highlightColor
++                             : (newFolderItem.enabled ? Theme.primaryColor : Theme.secondaryColor)
++                    }
++                }
++
++                TextField {
++                    id: newFolderField
++                    width: parent.width
++                    visible: root._newFolderOpen
++                    enabled: !root._creating
++                    placeholderText: root._tr("Name of the new folder", "Nom du nouveau dossier")
++                    label: root._createError !== "" ? root._createError : root._tr("Enter to create and open", "Valider pour créer et ouvrir")
++                    errorHighlight: root._createError !== ""
++                    EnterKey.enabled: text.trim().length > 0 && !root._creating
++                    EnterKey.iconSource: "image://theme/icon-m-enter-accept"
++                    EnterKey.onClicked: root._createFolder(text)
++                    onVisibleChanged: if (!visible) text = ""
++                }
++
++                BusyIndicator {
++                    anchors.horizontalCenter: parent.horizontalCenter
++                    running: root._creating
++                    visible: running
++                    size: BusyIndicatorSize.Small
++                }
++
++                Item { width: 1; height: Theme.paddingMedium }
++
++                BackgroundItem {
++                    id: rollItem
++                    width: parent.width
++                    height: Theme.itemSizeSmall
++                    visible: root._browsePath === "/"
++                    onClicked: root._shareHere(root.cameraRollLabel)
++                    Label {
++                        x: Theme.horizontalPageMargin
++                        width: parent.width - 2*Theme.horizontalPageMargin
++                        anchors.verticalCenter: parent.verticalCenter
++                        text: root._tr("Share to \"%1\" (stock folder)", "Partager dans « %1 » (dossier Jolla par défaut)").arg(root.cameraRollLabel)
++                        color: rollItem.highlighted ? Theme.highlightColor : Theme.secondaryColor
++                        truncationMode: TruncationMode.Fade
++                    }
++                }
++
++                BackgroundItem {
++                    id: upItem
++                    width: parent.width
++                    height: Theme.itemSizeSmall
++                    visible: root._browsePath !== "/"
++                    onClicked: root._load(root._parent(root._browsePath))
++                    HighlightImage {
++                        id: upIcon
++                        x: Theme.horizontalPageMargin
++                        anchors.verticalCenter: parent.verticalCenter
++                        source: "image://theme/icon-m-back"
++                        highlighted: upItem.highlighted
++                    }
++                    Label {
++                        anchors {
++                            left: upIcon.right; leftMargin: Theme.paddingMedium
++                            right: parent.right; rightMargin: Theme.horizontalPageMargin
++                            verticalCenter: parent.verticalCenter
++                        }
++                        text: root._tr("Parent folder", "Dossier parent")
++                        color: upItem.highlighted ? Theme.highlightColor : Theme.primaryColor
++                    }
++                }
++
++                BusyIndicator {
++                    anchors.horizontalCenter: parent.horizontalCenter
++                    running: root._loading
++                    visible: running
++                    size: BusyIndicatorSize.Medium
++                }
++
++                Label {
++                    x: Theme.horizontalPageMargin
++                    width: parent.width - 2*Theme.horizontalPageMargin
++                    visible: text.length > 0
++                    text: root._error !== "" ? root._error
++                          : (!root._loading && folderModel.count === 0 ? root._tr("No subfolder", "Aucun sous-dossier") : "")
++                    color: Theme.secondaryHighlightColor
++                    wrapMode: Text.Wrap
++                    font.pixelSize: Theme.fontSizeSmall
++                }
++
++                Repeater {
++                    model: folderModel
++                    delegate: BackgroundItem {
++                        id: folderItem
++                        width: parent.width
++                        height: Theme.itemSizeSmall
++                        onClicked: root._load(root._child(model.name))
++                        HighlightImage {
++                            id: folderIcon
++                            x: Theme.horizontalPageMargin
++                            anchors.verticalCenter: parent.verticalCenter
++                            source: "image://theme/icon-m-file-folder"
++                            highlighted: folderItem.highlighted
++                        }
++                        Label {
++                            anchors {
++                                left: folderIcon.right; leftMargin: Theme.paddingMedium
++                                right: parent.right; rightMargin: Theme.horizontalPageMargin
++                                verticalCenter: parent.verticalCenter
++                            }
++                            text: model.name
++                            color: folderItem.highlighted ? Theme.highlightColor : Theme.primaryColor
++                            truncationMode: TruncationMode.Fade
++                        }
++                    }
++                }
++
++                Item { width: 1; height: Theme.paddingLarge }
++            }
++        }
++    }
+ }
