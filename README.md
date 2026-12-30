@@ -26,11 +26,12 @@ mkdir -p /root/stock-cloud && cd /root/stock-cloud
 pkcon -p -y download . buteo-sync-plugins-social buteo-sync-plugins-social-onedrive buteo-sync-plugins-social-google buteo-sync-plugins-social-dropbox buteo-sync-plugins-social-knowncontacts libsocialcache libsocialcache-qml-plugin
 ```
 
-**2. Install.** Download all the files of the [release](https://github.com/bigbob-fun/sailfishos-cloud-accounts-fixes/releases/latest) into one empty folder. As root, in that folder:
+**2. Install.** As root (`devel-su`), download the [release](https://github.com/bigbob-fun/sailfishos-cloud-accounts-fixes/releases/latest) into a dedicated folder and install from there, so no other package can be touched:
 
 ```
-sha256sum -c SHA256SUMS
-rpm -Uvh *.rpm
+mkdir -p ~/bigbob-deployments && cd ~/bigbob-deployments && rm -f ./*.rpm
+curl -fsSL https://api.github.com/repos/bigbob-fun/sailfishos-cloud-accounts-fixes/releases/latest | grep -oE '"browser_download_url": *"[^"]+\.rpm"' | cut -d '"' -f4 | while read -r u; do curl -JLO "$u"; done
+rpm -Uvh ./*.rpm
 ```
 
 **3. Turn on the patches** you want in Settings → Patchmanager, then restart the phone.
